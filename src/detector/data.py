@@ -37,7 +37,6 @@ ATTEMPTED_SUFFIX = re.compile(r"\s*-\s*attempted$", re.IGNORECASE)
 class DataConfig:
     raw_dir: Path
     out_dir: Path
-    out_name: str = "cicids2017_clean.parquet"
     label_column: str = "label"
     attempted_policy: str = "benign"  # benign | keep | drop
     drop_nan_rows: bool = True
@@ -232,34 +231,103 @@ def clean(df: pd.DataFrame, cfg: DataConfig) -> tuple[pd.DataFrame, dict]:
 # CLI
 # ---------------------------------------------------------------------------
 
-def run(cfg: DataConfig) -> dict:
-    print(f"Reading CSVs from {cfg.raw_dir} ...", file=sys.stderr)
-    raw = read_raw_csvs(cfg.raw_dir)
-    df, report = clean(raw, cfg)
+def _merge_reports(reports: list[dict]) -> dict:
+    """Combine per-file reports into one summary (counts are summed)."""
+    total: dict = {"files": {}}
+    summed = ["rows_in", "rows_out", "repeated_header_rows_dropped", "attempted_rows",
+              "non_numeric_values_coerced", "inf_values_replaced", "rows_with_nan",
+              "duplicate_rows", "timestamp_parse_failures"]
+    for key in summed:
+        total[key] = sum(r.get(key, 0) for r in reports)
+    labels: dict[str, int] = {}
+    inf_cols: dict[str, int] = {}
+    for r in reports:
+        for k, v in r["label_counts"].items():
+            labels[k] = labels.get(k, 0) + v
+        for k, v in r["inf_values_by_column"].items():
+            inf_cols[k] = inf_cols.get(k, 0) + v
+    total["label_counts"] = dict(sorted(labels.items(), key=lambda kv: -kv[1]))
+    total["inf_values_by_column"] = inf_cols
+    # A column is constant overall only if it is constant in every file
+    const = set(reports[0]["constant_columns"])
+    for r in reports[1:]:
+        const &= set(r["constant_columns"])
+    total["constant_columns_in_every_file"] = sorted(const)
+    total["attempted_policy"] = reports[0]["attempted_policy"]
+    total["identifier_columns_missing"] = reports[0]["identifier_columns_missing"]
+    total["n_feature_columns"] = reports[0]["n_feature_columns"]
+    total["note"] = "duplicate_rows counts duplicates within each file, not across files"
+    return total
 
+
+def run(cfg: DataConfig, resume: bool = True, limit: int | None = None) -> dict:
+    """Clean each raw CSV separately (keeps memory low) and write one parquet per file.
+
+    Output: <out_dir>/<csv name>.parquet and <csv name>.report.json for each day,
+    plus clean_report.json summarizing all days. Days already cleaned are skipped
+    (resume=True), so an interrupted run can simply be started again.
+    """
+    files = sorted(Path(cfg.raw_dir).glob("*.csv"))
+    if not files:
+        raise FileNotFoundError(
+            f"No CSV files in {cfg.raw_dir}. Download the dataset first "
+            "(see data/README.md and scripts/download_data.sh)."
+        )
     cfg.out_dir.mkdir(parents=True, exist_ok=True)
-    out_path = cfg.out_dir / cfg.out_name
-    df.to_parquet(out_path, index=False)
-    report["output"] = str(out_path)
 
-    report_path = cfg.out_dir / "clean_report.json"
-    report_path.write_text(json.dumps(report, indent=2))
+    reports = []
+    for f in files:
+        out_path = cfg.out_dir / f"{f.stem}.parquet"
+        rep_path = cfg.out_dir / f"{f.stem}.report.json"
+        if resume and out_path.exists() and rep_path.exists():
+            print(f"Skipping {f.name} (already cleaned)", file=sys.stderr)
+            reports.append(json.loads(rep_path.read_text()))
+            continue
+        if limit is not None and limit <= 0:
+            print(f"Stopping before {f.name} (--max-files reached)", file=sys.stderr)
+            return {"incomplete": True}
+        print(f"Cleaning {f.name} ...", file=sys.stderr)
+        raw = read_csv_robust(f)
+        raw, _ = normalize_columns(raw)
+        raw["source_file"] = f.name
+        df, rep = clean(raw, cfg)
+        del raw
+        df.to_parquet(out_path, index=False)
+        rep["output"] = str(out_path)
+        rep_path.write_text(json.dumps(rep, indent=2))
+        reports.append(rep)
+        if limit is not None:
+            limit -= 1
+        print(f"  {rep['rows_in']:,} rows in -> {rep['rows_out']:,} out", file=sys.stderr)
+        del df
+
+    report = _merge_reports(reports)
+    report["files"] = {Path(r["output"]).name: r for r in reports}
+    report["output"] = str(cfg.out_dir)
+    (cfg.out_dir / "clean_report.json").write_text(json.dumps(report, indent=2))
     return report
 
 
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Clean raw flow CSVs into parquet.")
     parser.add_argument("--config", default="configs/data.yaml")
+    parser.add_argument("--fresh", action="store_true",
+                        help="re-clean every file instead of skipping finished ones")
+    parser.add_argument("--max-files", type=int, default=None,
+                        help="clean at most this many new files, then stop")
     args = parser.parse_args(argv)
 
-    report = run(DataConfig.from_yaml(args.config))
+    report = run(DataConfig.from_yaml(args.config), resume=not args.fresh, limit=args.max_files)
+    if report.get("incomplete"):
+        print("Stopped early; run again to continue.")
+        return
     print(f"\nRows: {report['rows_in']:,} in -> {report['rows_out']:,} out")
     print(f"Inf values replaced: {report['inf_values_replaced']:,}  "
           f"NaN rows: {report['rows_with_nan']:,}  duplicates: {report['duplicate_rows']:,}")
     print("Label counts:")
     for name, n in report["label_counts"].items():
         print(f"  {name:<40} {n:>10,}")
-    print(f"\nWrote {report['output']} and clean_report.json")
+    print(f"\nWrote one parquet per day and clean_report.json to {report['output']}")
 
 
 if __name__ == "__main__":

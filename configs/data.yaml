@@ -1,8 +1,7 @@
 # Settings for `python -m detector.data` (make data)
 
 raw_dir: data/raw/cicids2017      # folder of CSVs, one per capture day
-out_dir: data/interim
-out_name: cicids2017_clean.parquet
+out_dir: data/interim/cicids2017   # one parquet per day is written here
 
 # Column that holds the class label (matched after names are snake_cased)
 label_column: label
@@ -26,6 +25,7 @@ downcast_float32: true
 # Identifier columns are KEPT in interim data (needed for time-based splits
 # and lab labeling) and removed later in features.py. Listed here so the
 # report can confirm they exist.
+# Corrected CIC-IDS2017 headers: Flow ID, Src IP, Src Port, Dst IP, Dst Port, Timestamp
 identifier_columns:
   - flow_id
   - src_ip

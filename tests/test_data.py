@@ -107,7 +107,7 @@ def test_run_writes_parquet_and_report(raw_dir, tmp_path):
     pytest.importorskip("pyarrow")
     cfg = make_cfg(raw_dir, tmp_path)
     report = run(cfg)
-    assert (cfg.out_dir / cfg.out_name).exists()
+    assert (cfg.out_dir / "day1.parquet").exists()
     assert (cfg.out_dir / "clean_report.json").exists()
     assert report["rows_out"] == 4
 
